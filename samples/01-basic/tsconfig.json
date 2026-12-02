@@ -1,12 +1,20 @@
 {
   "compilerOptions": {
-    "module": "commonjs",
-    "target": "es2021",
+    "module": "nodenext",
+    "target": "es2023",
     "strict": true,
     "experimentalDecorators": true,
     "emitDecoratorMetadata": true,
     "skipLibCheck": true,
-    "outDir": "./dist"
+    "outDir": "./dist",
+    "moduleResolution": "nodenext",
+    "useDefineForClassFields": false,
+    "types": [
+      "node"
+    ],
+    "esModuleInterop": true
   },
-  "include": ["src/**/*"]
+  "include": [
+    "src/**/*"
+  ]
 }

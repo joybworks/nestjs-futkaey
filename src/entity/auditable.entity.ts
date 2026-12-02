@@ -28,3 +28,28 @@ export abstract class AuditableEntity extends IdEntity {
   @DeleteDateColumn({ type: 'timestamp', nullable: true })
   public deletedAt?: Date | null;
 }
+
+/**
+ * Audit trail fields for relational databases. {@link AuditableEntity} declares its user columns without a type
+ * (fine for MongoDB, unmappable on SQL); this one pins them to varchar so it works on PostgreSQL, MySQL, etc.
+ * User ids are stored as strings (UUIDs, or whatever your auth layer issues).
+ */
+export abstract class SqlAuditableEntity extends IdEntity {
+  @Column({ type: 'varchar', length: 64 })
+  public createdBy!: string;
+
+  @CreateDateColumn({ type: 'timestamp', default: () => 'CURRENT_TIMESTAMP(6)' })
+  public createdAt!: Date;
+
+  @Column({ type: 'varchar', length: 64 })
+  public updatedBy!: string;
+
+  @UpdateDateColumn({ type: 'timestamp', default: () => 'CURRENT_TIMESTAMP(6)' })
+  public updatedAt!: Date;
+
+  @Column({ type: 'varchar', length: 64, nullable: true })
+  public deletedBy?: string | null;
+
+  @DeleteDateColumn({ type: 'timestamp', nullable: true })
+  public deletedAt?: Date | null;
+}

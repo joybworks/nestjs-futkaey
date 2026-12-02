@@ -23,7 +23,6 @@ import { CardModule } from './card/card.module';
     TypeOrmModule.forRoot({
       type: 'mongodb',
       url: process.env.MONGO_URI ?? 'mongodb://localhost:27017/futkaey-sample-04',
-      useUnifiedTopology: true,
       entities: [__dirname + '/**/*.entity{.ts,.js}'],
       synchronize: true,
     }),

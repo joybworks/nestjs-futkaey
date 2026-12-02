@@ -21,7 +21,7 @@ import { OrderModule } from './order/order.module';
       },
     }),
     TypeOrmModule.forRoot({
-      type: 'sqlite',
+      type: 'better-sqlite3',
       database: ':memory:',
       synchronize: true,
       logging: false,

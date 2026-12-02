@@ -1,10 +1,10 @@
 // Config
-export { getAuditConfig, getContextFields, getContextValue, getHierarchyLevels, getModuleOptions, getSystemUserId, getTenancyConfig, isRegularMode, setModuleOptions } from './config/nestjs-futkaey.accessor';
+export { getAuditConfig, getContextFields, getContextValue, getHierarchyLevels, getModuleOptions, getSystemUserId, getSystemUserIds, getTenancyConfig, isRegularMode, isSystemId, setModuleOptions } from './config/nestjs-futkaey.accessor';
 export { MetadataKeys, NESTJS_FUTkaey_CONTEXT_PROVIDER, NESTJS_FUTkaey_OPTIONS } from './config/nestjs-futkaey.constants';
 export {
   AuditConfig,
   ContextFieldConfig, CustomHierarchyModeConfig,
-  HierarchyLevel, MultiTenantModeConfig, NestjsFutkaeyAsyncOptions, NestjsFutkaeyModuleOptions, RegularModeConfig, TenancyConfig,
+  HierarchyLevel, MultiTenantModeConfig, NestjsFutkaeyAsyncOptions, NestjsFutkaeyModuleOptions, RegularModeConfig, SystemUserIdConfig, TenancyConfig,
   TenancyMode
 } from './config/nestjs-futkaey.interfaces';
 export { NestjsFutkaeyModule } from './config/nestjs-futkaey.module';
@@ -17,7 +17,7 @@ export { ContextMiddleware } from './context/context.middleware';
 export { NoopContextProvider } from './context/noop-context.provider';
 
 // Entity
-export { AuditableEntity } from './entity/auditable.entity';
+export { AuditableEntity, SqlAuditableEntity } from './entity/auditable.entity';
 export { putBackIdForUpdate, removeIdForUpdate, sanitizeId } from './entity/entity.util';
 export { IdEntity } from './entity/id.entity';
 export { TenantAware, isTenantAware } from './entity/tenant-aware.decorator';
@@ -31,15 +31,27 @@ export { AggregateContext, AggregatePropertyOptions, DomainAccess, DomainEventCo
 // Repository
 export { AppRepository } from './repository/app.repository';
 export { contextualize, contextualizeArray } from './repository/contextualize.util';
-export { escapeLikeToRegex, getDefaultSystemUserId, isDatabaseId, isMongoDriver, newDatabaseId, newId, toDate, toDateForDatabase } from './repository/db.util';
-export type { DatabaseId } from './repository/db.util';
+export { defaultSystemIdForDialect, dialectOf, dialectOfType, escapeLikeToRegex, getDefaultDialect, getDefaultSystemUserId, isBuiltInSystemId, isDatabaseId, isMongoDriver, newDatabaseId, newId, toDate, toDateForDatabase } from './repository/db.util';
+export type { DatabaseId, IdDialect } from './repository/db.util';
 export { DomainEntityInterface, MarshallerMixin } from './repository/marshaller.mixin';
 export { RepositoryMixin } from './repository/repository.mixin';
+export type { RepositoryInstance } from './repository/repository.mixin';
+
+// Naming
+export { SnakeNamingStrategy, snakeCase } from './naming/snake-naming.strategy';
 
 // Dynamic
-export { DYNAMIC_ENTITY_METADATA, DynamicEntity, DynamicEntityMetadata, getDynamicCollectionName, getDynamicEntityClass, isDynamicEntity } from './dynamic/dynamic-entity.decorator';
+export { DYNAMIC_ENTITY_METADATA, DynamicEntity, DynamicEntityMetadata, DynamicEntityLifecycleOptions, DynamicProvisionMode, DynamicReadMissing, getDynamicCollectionName, getDynamicEntityClass, isDynamicEntity } from './dynamic/dynamic-entity.decorator';
+export { applyEntitySchemas, ensureSchemas } from './repository/schema.util';
 export { DynamicRepositoryMixin } from './dynamic/dynamic-repository.mixin';
+export type { DynamicRepositoryOptions } from './dynamic/dynamic-repository.mixin';
+export {
+  assertSafeIdentifier, createDynamicTable, dropDynamicTable, listDynamicTables, namePattern, quoteIdentifier,
+  quoteTablePath, splitTablePath, sqlFlavorOf, syncDynamicTableColumns, tableExists,
+} from './dynamic/dynamic-sql.util';
+export type { SqlExecutor, SqlFlavor, TablePath } from './dynamic/dynamic-sql.util';
 export { DynamicRepository } from './dynamic/dynamic.repository';
+export type { DynamicSyncResult } from './dynamic/dynamic.repository';
 
 // Operators
 export { Regex } from './operators/operators';

@@ -18,12 +18,42 @@ export interface DynamicEntityMetadata {
    * rejected rather than attempted.
    */
   readOnly?: boolean;
+  /** When the per-instance table/collection is created. See {@link DynamicProvisionMode}. Default `lazy`. */
+  provision: DynamicProvisionMode;
+  /** What reads do when the table/collection does not exist yet. See {@link DynamicReadMissing}. Default `empty`. */
+  readMissing: DynamicReadMissing;
+  /** Overrides the module-wide `dynamic.syncOnBoot` for this entity. */
+  syncOnBoot?: boolean;
+}
+
+/**
+ * - `lazy`: created right before the first write (default).
+ * - `eager`: created only by an explicit `init(id)`; writes never create it.
+ * - `manual`: futkaey never creates or drops it (`init`/`destroy` are rejected); you own the DDL.
+ */
+export type DynamicProvisionMode = 'lazy' | 'eager' | 'manual';
+
+/**
+ * - `empty`: reads on a missing table/collection return an empty result (`[]`, `null`, `0`, `false`).
+ * - `throw`: reads are passed to the database, which raises its own error.
+ */
+export type DynamicReadMissing = 'empty' | 'throw';
+
+export interface DynamicEntityLifecycleOptions {
+  idField: string;
+  textSearchFields?: string[];
+  readOnly?: boolean;
+  provision?: DynamicProvisionMode;
+  readMissing?: DynamicReadMissing;
+  syncOnBoot?: boolean;
+  /** Relational schema of the base table and its clones (e.g. `app`). Ignored by MongoDB. */
+  schema?: string;
 }
 
 export function DynamicEntity(
   options:
-    | { baseName: string; idField: string; textSearchFields?: string[]; readOnly?: boolean }
-    | { collectionNameGenerator: (id: string) => string; textSearchFields?: string[]; idField: string; readOnly?: boolean }
+    | ({ baseName: string } & DynamicEntityLifecycleOptions)
+    | ({ collectionNameGenerator: (id: string) => string } & DynamicEntityLifecycleOptions)
 ): ClassDecorator {
   return (target: any) => {
     let idField: string;
@@ -54,9 +84,12 @@ export function DynamicEntity(
       idField,
       textSearchFields: options.textSearchFields,
       readOnly: options.readOnly ?? false,
+      provision: options.provision ?? 'lazy',
+      readMissing: options.readMissing ?? 'empty',
+      syncOnBoot: options.syncOnBoot,
     });
 
-    const entityDecorator = Entity({ name: baseCollectionName });
+    const entityDecorator = Entity({ name: baseCollectionName, schema: options.schema });
     return entityDecorator(target);
   };
 }

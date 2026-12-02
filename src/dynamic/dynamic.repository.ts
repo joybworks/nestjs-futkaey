@@ -2,7 +2,7 @@
 import { AggregateRoot } from '@nestjs/cqrs';
 import {
   DeepPartial, DeleteResult, EntityManager, EntityMetadata, EntityTarget,
-  FindManyOptions, FindOneOptions, FindOptionsWhere, InsertResult, ObjectId,
+  FindManyOptions, FindOneOptions, FindOptionsWhere, InsertResult,
   QueryRunner, RemoveOptions, SaveOptions, SelectQueryBuilder, UpdateResult
 } from 'typeorm';
 import { PickKeysByType } from 'typeorm/common/PickKeysByType';
@@ -10,6 +10,14 @@ import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity
 import { UpsertOptions } from 'typeorm/repository/UpsertOptions';
 import { AppRepository } from '../repository/app.repository';
 import { IdEntity } from '../entity/id.entity';
+import type { ObjectIdLike } from '../repository/db.util';
+
+export interface DynamicSyncResult {
+  /** Table or collection name. */
+  name: string;
+  /** Columns added to a SQL table (empty for MongoDB, whose indexes are simply re-ensured). */
+  added: string[];
+}
 
 type RequireIdField<T, IdField extends keyof T> = T & Required<Pick<T, IdField>>;
 
@@ -33,6 +41,13 @@ export abstract class DynamicRepository<
   abstract getId(entity: AppEntity): any;
   abstract init(id: any): Promise<void>;
   abstract destroy(id: any): Promise<void>;
+  /** Whether the table/collection of this instance exists (never creates it). */
+  abstract isProvisioned(id: any): Promise<boolean>;
+  /**
+   * Brings existing per-instance tables in line with the base table (additive; PostgreSQL) or re-ensures indexes
+   * (MongoDB). With an id only that instance, otherwise every existing instance. Returns what changed per table.
+   */
+  abstract syncSchema(id?: any): Promise<DynamicSyncResult[]>;
   abstract create(): AppModel;
   abstract create(entityLikeArray: DeepPartial<AppModel>[]): AppModel[];
   abstract create(entityLike: DeepPartial<AppModel>): AppModel;
@@ -54,9 +69,8 @@ export abstract class DynamicRepository<
   abstract recover<T extends DeepPartial<AppEntity>>(entity: T, options?: SaveOptions): Promise<T & AppEntity>;
   abstract insert(entity: QueryDeepPartialEntity<AppEntity> | QueryDeepPartialEntity<AppEntity>[]): Promise<InsertResult>;
   abstract upsert(entityOrEntities: Partial<AppModel> | Partial<AppModel>[], conflictPathsOrOptions: string[] | UpsertOptions<AppEntity>): Promise<InsertResult>;
-  abstract exist(options?: FindManyOptions<RequireIdField<AppEntity, IdField>>): Promise<boolean>;
   abstract findByIds(ids: any[]): Promise<AppModel[]>;
-  abstract findOneById(id: number | string | Date | ObjectId): Promise<AppModel | null>;
+  abstract findOneById(id: number | string | Date | ObjectIdLike): Promise<AppModel | null>;
   abstract findOneOrFail(options: FindOneOptions<RequireIdField<AppEntity, IdField>>): Promise<AppModel>;
   abstract query(query: string, parameters?: any[]): Promise<any>;
   abstract clear(): Promise<void>;

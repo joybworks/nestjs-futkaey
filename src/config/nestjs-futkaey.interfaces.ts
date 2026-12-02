@@ -1,3 +1,9 @@
+/**
+ * A system id for every id format. A plain string is used as is for all databases; use the object form in an app
+ * that talks to both a relational and a document database, so each repository gets an id in its own format.
+ */
+export type SystemUserIdConfig = string | { relational?: string; document?: string };
+
 export type TenancyMode = 'regular' | 'multi-tenant' | 'custom-hierarchy';
 
 export interface HierarchyLevel {
@@ -18,13 +24,13 @@ export interface RegularModeConfig {
 export interface MultiTenantModeConfig {
   mode: 'multi-tenant';
   tenant: HierarchyLevel;
-  systemUserId?: string;
+  systemUserId?: SystemUserIdConfig;
 }
 
 export interface CustomHierarchyModeConfig {
   mode: 'custom-hierarchy';
   hierarchy: HierarchyLevel[];
-  systemUserId?: string;
+  systemUserId?: SystemUserIdConfig;
 }
 
 export type TenancyConfig = RegularModeConfig | MultiTenantModeConfig | CustomHierarchyModeConfig;
@@ -64,14 +70,21 @@ export interface NestjsFutkaeyModuleOptions {
   audit?: AuditConfig;
   /**
    * System user ID for audit/tenant fallbacks (must match your `id` column format).
-   * When omitted, derived from `databaseType`.
+   * When omitted, derived from the database driver. In an app that uses a relational and a document database, pass
+   * `{ relational, document }` (or leave it out) so every repository gets an id in its own format.
    */
-  systemUserId?: string;
+  systemUserId?: SystemUserIdConfig;
   /**
-   * TypeORM driver type (e.g. `mongodb`, `postgres`, `sqlite`).
-   * Picks the default `systemUserId` for that driver's `id` column when not set explicitly.
+   * The default TypeORM driver type (e.g. `mongodb`, `postgres`, `sqlite`), used where no repository is involved
+   * (aggregates, request context, bare `newId()` calls). Repositories always follow their own data source, so with
+   * two databases this only picks the default.
    */
   databaseType?: string;
+  /** Dynamic entity behaviour that applies to every `@DynamicEntity` unless the entity overrides it. */
+  dynamic?: {
+    /** Run `syncSchema()` for every dynamic entity at application bootstrap (default: true). Additive and best-effort. */
+    syncOnBoot?: boolean;
+  };
 }
 
 export interface NestjsFutkaeyAsyncOptions {

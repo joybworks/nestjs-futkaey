@@ -2,13 +2,13 @@
 import { Injectable, mixin, Type } from '@nestjs/common';
 import { BasicAggregateRoot } from '../aggregate/aggregate-root';
 import { DomainAccess } from '../aggregate/aggregate.interfaces';
-import { getSystemUserId } from '../config/nestjs-futkaey.accessor';
+import { getSystemUserId, isSystemId } from '../config/nestjs-futkaey.accessor';
 import { IdEntity } from '../entity/id.entity';
-import { newId, toDate } from './db.util';
+import { type IdDialect, newId, toDate } from './db.util';
 
 export interface DomainEntityInterface<AppEntity extends IdEntity, AppModel extends BasicAggregateRoot> {
   toDomain(entity: AppEntity): AppModel;
-  fromDomain(model: AppModel): AppEntity;
+  fromDomain(model: AppModel, dialect?: IdDialect): AppEntity;
 }
 
 export const MarshallerMixin = <AppEntity extends IdEntity, AppModel extends BasicAggregateRoot>(
@@ -17,9 +17,13 @@ export const MarshallerMixin = <AppEntity extends IdEntity, AppModel extends Bas
 ) => {
   @Injectable()
   class MarshallerService implements DomainEntityInterface<AppEntity, AppModel> {
-    fromDomain(model: AppModel): AppEntity {
+    /**
+     * @param dialect Id format of the database the entity is written to. The model may carry a system id in another
+     *                format (an aggregate does not know its database), so a system id is mapped to this dialect's.
+     */
+    fromDomain(model: AppModel, dialect?: IdDialect): AppEntity {
       const entity = new tEntity();
-      const systemUserId = getSystemUserId();
+      const systemUserId = getSystemUserId(dialect);
       Object.entries(model.getAggregateProperties<AppModel>() ?? {}).forEach(([k, val]) => {
         const key = k as keyof AppModel;
         if (Object.prototype.hasOwnProperty.call(model, key) && model[key] !== undefined) {
@@ -30,7 +34,8 @@ export const MarshallerMixin = <AppEntity extends IdEntity, AppModel extends Bas
           switch (val?.type) {
             case 'id':
               try {
-                (entity as any)[key] = newId((model[key] || systemUserId) as string);
+                const raw = !model[key] || isSystemId(model[key]) ? systemUserId : model[key];
+                (entity as any)[key] = newId(raw as string, dialect);
               } catch {
                 (entity as any)[key] = model[key];
               }

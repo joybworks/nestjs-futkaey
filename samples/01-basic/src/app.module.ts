@@ -17,7 +17,7 @@ import { LookupModule } from './lookup/lookup.module';
       },
     }),
     TypeOrmModule.forRoot({
-      type: 'sqlite',
+      type: 'better-sqlite3',
       database: ':memory:',
       synchronize: true,
       logging: false,

@@ -10,7 +10,6 @@ import {
   FindOptionsWhere,
   In,
   InsertResult,
-  ObjectId,
   Repository,
   SaveOptions,
   UpdateResult
@@ -19,22 +18,41 @@ import { PickKeysByType } from 'typeorm/common/PickKeysByType';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { UpsertOptions } from 'typeorm/repository/UpsertOptions';
 import { BasicAggregateRoot } from '../aggregate/aggregate-root';
+import { getContextValue, getHierarchyLevels, isRegularMode, isSystemId } from '../config/nestjs-futkaey.accessor';
 import { putBackIdForUpdate, removeIdForUpdate } from '../entity/entity.util';
 import { IdEntity } from '../entity/id.entity';
+import { isTenantAware } from '../entity/tenant-aware.decorator';
 import { AppRepository } from './app.repository';
 import { contextualize, contextualizeArray } from './contextualize.util';
-import { isMongoDriver as checkIsMongoDriver, escapeLikeToRegex } from './db.util';
+import {
+  dialectOf, isMongoDriver as checkIsMongoDriver, escapeLikeToRegex, type IdDialect, type ObjectIdLike,
+} from './db.util';
 import { MarshallerMixin } from './marshaller.mixin';
 
 type FindOperatorType = 'not' | 'lessThan' | 'lessThanOrEqual' | 'moreThan' | 'moreThanOrEqual' |
   'equal' | 'between' | 'in' | 'any' | 'isNull' | 'like' | 'ilike' | 'regex' |
   'arrayContains' | 'arrayContainedBy' | 'arrayOverlap' | 'raw' | 'or' | 'and';
 
+const noRowsUpdated = (): UpdateResult =>
+  Object.assign(new UpdateResult(), { raw: [], affected: 0, generatedMaps: [] });
+const noRowsDeleted = (): DeleteResult => Object.assign(new DeleteResult(), { raw: [], affected: 0 });
+
+/**
+ * Public instance shape of a repository built by {@link RepositoryMixin}.
+ * A mapped type is used instead of `AppRepository` itself so that subclasses do not inherit its
+ * `abstract` modifiers (which would force every subclass to re-implement the whole API).
+ */
+export type RepositoryInstance<AppEntity extends IdEntity, AppModel extends BasicAggregateRoot> =
+  { [K in keyof AppRepository<AppEntity, AppModel>]: AppRepository<AppEntity, AppModel>[K] } &
+  { repository: Repository<AppEntity> };
+
 export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends BasicAggregateRoot>(
   tEntity: Type<AppEntity>,
   tModel: Type<AppModel>,
-) => {
-  type PrimitiveCriteria = string | string[] | number | number[] | Date | Date[] | ObjectId | ObjectId[];
+): Type<RepositoryInstance<AppEntity, AppModel>> => {
+  type PrimitiveCriteria = string | string[] | number | number[] | Date | Date[] | ObjectIdLike | ObjectIdLike[];
+  // TypeORM types its criteria with the `mongodb` ObjectId class; ours is structural, so narrow at the call boundary.
+  type RepositoryCriteria = Parameters<Repository<AppEntity>['update']>[0];
 
   @Injectable()
   class CustomRepository implements AppRepository<AppEntity, AppModel> {
@@ -53,10 +71,56 @@ export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends Bas
 
     #contextualize<T, V>(docOrDocs: T | T[], access: 'read' | 'write' = 'read'): V {
       const forMongo = this.#isMongoDriver();
+      const dialect = this.#dialect();
       if (Array.isArray(docOrDocs)) {
-        return contextualizeArray(tEntity, docOrDocs, access, forMongo) as unknown as V;
+        return contextualizeArray(tEntity, docOrDocs, access, forMongo, dialect) as unknown as V;
       }
-      return contextualize(tEntity, docOrDocs, access, forMongo) as unknown as V;
+      return contextualize(tEntity, docOrDocs, access, forMongo, dialect) as unknown as V;
+    }
+
+    /**
+     * True when the current request runs as a real tenant: tenant-aware entity, a tenant mode, and a tenant value in
+     * the request context that is not the system id. Without it (system context, e.g. a super admin that is not
+     * impersonating) nothing is scoped. Under impersonation the context holds the impersonated tenant, so it is scoped.
+     */
+    #isTenantScoped(): boolean {
+      if (isRegularMode() || !isTenantAware(tEntity)) return false;
+      return getHierarchyLevels().some(level => {
+        const value = getContextValue(level.clsKey ?? level.headerName);
+        return !!value && !isSystemId(value);
+      });
+    }
+
+    /** Ids from `ids` that exist in the current tenant. Includes soft-deleted rows so `restore` can find them. */
+    async #idsInScope(ids: unknown[]): Promise<any[]> {
+      const where = { id: In(ids) } as FindOptionsWhere<AppEntity>;
+      const rows = this.#isMongoDriver()
+        ? await this.repository.find({ where: this.#buildOptionsWhere(where) } as FindManyOptions<AppEntity>)
+        : await this.repository.find({
+            where: this.#contextualize(where),
+            withDeleted: true,
+          } as FindManyOptions<AppEntity>);
+      return rows.map(row => (row as any).id);
+    }
+
+    /**
+     * Writes by primitive id are limited to rows of the current tenant. Returns the ids that may be written
+     * (all of them when the request is not tenant scoped), keeping the caller's single/array shape.
+     */
+    async #allowedCriteria(criteria: PrimitiveCriteria): Promise<PrimitiveCriteria | null> {
+      if (!this.#isTenantScoped()) return criteria;
+      const allowed = await this.#idsInScope(Array.isArray(criteria) ? criteria : [criteria]);
+      if (allowed.length === 0) return null;
+      return (Array.isArray(criteria) ? allowed : allowed[0]) as PrimitiveCriteria;
+    }
+
+    /** Fields of an update payload. Tenant fields are never written by an update: a row cannot change tenant. */
+    #updatePayload(doc: unknown, extra: Record<string, unknown> = {}): QueryDeepPartialEntity<AppEntity> {
+      const stamped: any = this.#contextualize({ ...(doc as object), ...extra }, 'write');
+      if (!isRegularMode() && isTenantAware(tEntity)) {
+        for (const level of getHierarchyLevels()) delete stamped[level.fieldName];
+      }
+      return removeIdForUpdate(stamped) as QueryDeepPartialEntity<AppEntity>;
     }
 
     #toDomain(entity: AppEntity): AppModel {
@@ -77,7 +141,12 @@ export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends Bas
     }
 
     #fromDomain(model: AppModel): AppEntity {
-      return this.#marshallerService.fromDomain(model);
+      return this.#marshallerService.fromDomain(model, this.#dialect());
+    }
+
+    /** Id format of the database this repository talks to (so one app can use a relational and a document one). */
+    #dialect(): IdDialect | undefined {
+      return dialectOf(this.repository);
     }
 
     #isMongoDriver(): boolean {
@@ -263,12 +332,18 @@ export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends Bas
 
     async update(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>, partialEntity: Partial<AppModel>): Promise<UpdateResult> {
       const isMongo = this.#isMongoDriver();
-      const query: PrimitiveCriteria | FindOptionsWhere<AppEntity> = this.#isPrimitiveType(criteria)
-        ? criteria
-        : (isMongo
+      let query: PrimitiveCriteria | FindOptionsWhere<AppEntity>;
+      if (this.#isPrimitiveType(criteria)) {
+        const allowed = await this.#allowedCriteria(criteria as PrimitiveCriteria);
+        if (allowed === null) return noRowsUpdated();
+        query = allowed;
+      } else {
+        query = isMongo
           ? (putBackIdForUpdate(this.#buildMongoFilter(criteria as FindOptionsWhere<AppEntity>)) as unknown as FindOptionsWhere<AppEntity>)
-          : this.#contextualize(criteria as FindOptionsWhere<AppEntity>, 'read'));
-      return this.repository.update(query, removeIdForUpdate(this.#contextualize(this.#fromDomain(partialEntity as AppModel), 'write')));
+          : this.#contextualize(criteria as FindOptionsWhere<AppEntity>, 'read');
+      }
+      const payload = this.#updatePayload(this.#fromDomain(partialEntity as AppModel));
+      return this.repository.update(query as RepositoryCriteria, payload);
     }
 
     async upsert(entityOrEntities: Partial<AppModel> | Partial<AppModel>[], conflictPathsOrOptions: string[] | UpsertOptions<AppEntity>): Promise<InsertResult> {
@@ -283,55 +358,69 @@ export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends Bas
       );
     }
 
-    delete(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>): Promise<DeleteResult> {
+    async delete(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>): Promise<DeleteResult> {
       const isMongo = this.#isMongoDriver();
-      if (this.#isPrimitiveType(criteria)) return this.repository.delete(criteria);
+      if (this.#isPrimitiveType(criteria)) {
+        const allowed = await this.#allowedCriteria(criteria as PrimitiveCriteria);
+        if (allowed === null) return noRowsDeleted();
+        return this.repository.delete(allowed as RepositoryCriteria);
+      }
       const effective: PrimitiveCriteria | FindOptionsWhere<AppEntity> = isMongo
         ? (this.#buildOptionsWhere(criteria as FindOptionsWhere<AppEntity>) as unknown as FindOptionsWhere<AppEntity>)
         : this.#contextualize(criteria as FindOptionsWhere<AppEntity>);
-      return this.repository.delete(putBackIdForUpdate(effective));
+      return this.repository.delete(putBackIdForUpdate(effective) as RepositoryCriteria);
     }
 
-    softDelete(criteria: PrimitiveCriteria | ObjectId | ObjectId[] | FindOptionsWhere<AppEntity>, partialEntity: Partial<AppModel>): Promise<UpdateResult> {
+    async softDelete(
+      criteria: PrimitiveCriteria | ObjectIdLike | ObjectIdLike[] | FindOptionsWhere<AppEntity>,
+      partialEntity: Partial<AppModel>,
+    ): Promise<UpdateResult> {
       const isMongo = this.#isMongoDriver();
       if (this.#isPrimitiveType(criteria)) {
+        const allowed = await this.#allowedCriteria(criteria as PrimitiveCriteria);
+        if (allowed === null) return noRowsUpdated();
         if (isMongo) {
-          return this.repository.update(criteria, removeIdForUpdate(this.#contextualize(this.#fromDomain(partialEntity as AppModel), 'write')));
-        } else {
-          return this.repository.update(criteria as FindOptionsWhere<AppEntity>, this.#softDeleteValues(partialEntity));
+          const payload = this.#updatePayload(this.#fromDomain(partialEntity as AppModel));
+          return this.repository.update(allowed as RepositoryCriteria, payload);
         }
+        const where = allowed as unknown as FindOptionsWhere<AppEntity>;
+        return this.repository.update(where, this.#softDeleteValues(partialEntity));
       }
       const effective = isMongo
         ? (this.#buildOptionsWhere(criteria as FindOptionsWhere<AppEntity>) as unknown as FindOptionsWhere<AppEntity>)
         : this.#contextualize(criteria as FindOptionsWhere<AppEntity>) as FindOptionsWhere<AppEntity>;
       if (isMongo) {
-        return this.repository.update(putBackIdForUpdate(effective), removeIdForUpdate(this.#contextualize(this.#fromDomain(partialEntity as AppModel), 'write')));
-      } else {
-        return this.repository.update(effective, this.#softDeleteValues(partialEntity));
+        const payload = this.#updatePayload(this.#fromDomain(partialEntity as AppModel));
+        return this.repository.update(putBackIdForUpdate(effective), payload);
       }
+      return this.repository.update(effective, this.#softDeleteValues(partialEntity));
     }
 
-    restore(criteria: PrimitiveCriteria | ObjectId | ObjectId[] | FindOptionsWhere<AppEntity>, partialEntity: Partial<AppModel>): Promise<UpdateResult> {
+    async restore(
+      criteria: PrimitiveCriteria | ObjectIdLike | ObjectIdLike[] | FindOptionsWhere<AppEntity>,
+      partialEntity: Partial<AppModel>,
+    ): Promise<UpdateResult> {
       const checkpoint = { deletedAt: null, deletedBy: null };
       const isMongo = this.#isMongoDriver();
       if (this.#isPrimitiveType(criteria)) {
+        const allowed = await this.#allowedCriteria(criteria as PrimitiveCriteria);
+        if (allowed === null) return noRowsUpdated();
         if (isMongo) {
-          return this.repository.update(criteria, removeIdForUpdate(this.#contextualize({ ...this.#fromDomain(partialEntity as AppModel), ...checkpoint }, 'write')));
-        } else {
-          return this.repository.update(criteria as FindOptionsWhere<AppEntity>, checkpoint as unknown as QueryDeepPartialEntity<AppEntity>);
+          const payload = this.#updatePayload(this.#fromDomain(partialEntity as AppModel), checkpoint);
+          return this.repository.update(allowed as RepositoryCriteria, payload);
         }
+        const where = allowed as unknown as FindOptionsWhere<AppEntity>;
+        return this.repository.update(where, checkpoint as unknown as QueryDeepPartialEntity<AppEntity>);
       }
       const effective = isMongo
         ? (this.#buildOptionsWhere(criteria as FindOptionsWhere<AppEntity>) as unknown as FindOptionsWhere<AppEntity>)
         : this.#contextualize(criteria as FindOptionsWhere<AppEntity>) as FindOptionsWhere<AppEntity>;
       if (isMongo) {
-        return this.repository.update(putBackIdForUpdate(effective), removeIdForUpdate(this.#contextualize({ ...this.#fromDomain(partialEntity as AppModel), ...checkpoint }, 'write')));
-      } else {
-        return this.repository.update(effective, checkpoint as unknown as QueryDeepPartialEntity<AppEntity>);
+        const payload = this.#updatePayload(this.#fromDomain(partialEntity as AppModel), checkpoint);
+        return this.repository.update(putBackIdForUpdate(effective), payload);
       }
+      return this.repository.update(effective, checkpoint as unknown as QueryDeepPartialEntity<AppEntity>);
     }
-
-    exist = this.repository.exist;
 
     async exists(options?: FindManyOptions<AppEntity>): Promise<boolean> {
       if (this.#isMongoDriver()) {
@@ -452,7 +541,7 @@ export const RepositoryMixin = <AppEntity extends IdEntity, AppModel extends Bas
       return response ? this.#toDomain(response) : null;
     }
 
-    async findOneById(id: number | string | Date | ObjectId): Promise<AppModel | null> {
+    async findOneById(id: number | string | Date | ObjectIdLike): Promise<AppModel | null> {
       const where = { id } as FindOptionsWhere<AppEntity>;
       return this.findOneBy(where);
     }

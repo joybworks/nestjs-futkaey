@@ -9,15 +9,18 @@
   },
   "dependencies": {
     "@joyb-works/nestjs-futkaey": "file:../..",
-    "@nestjs/common": "^11.0.0",
-    "@nestjs/core": "^11.0.0",
-    "@nestjs/platform-express": "^11.0.0",
-    "@nestjs/typeorm": "^10.0.0",
-    "reflect-metadata": "^0.2.0",
-    "typeorm": "^0.3.0"
+    "@nestjs/common": "^12.6.3",
+    "@nestjs/core": "^12.6.3",
+    "@nestjs/cqrs": "^12.1.3",
+    "@nestjs/platform-express": "^12.6.3",
+    "@nestjs/typeorm": "^12.0.3",
+    "better-sqlite3": "^12.0.0",
+    "reflect-metadata": "^0.2.2",
+    "typeorm": "^1.1.3"
   },
   "devDependencies": {
-    "@nestjs/cli": "^10.0.0",
-    "typescript": "~5.7.0"
+    "@nestjs/cli": "^12.0.15",
+    "typescript": "~6.0.3",
+    "@types/node": "^26.6.11"
   }
 }

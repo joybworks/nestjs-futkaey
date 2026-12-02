@@ -22,7 +22,7 @@ jobs:
 
       - uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version-file: .nvmrc
           cache: npm
 
       - run: npm ci
@@ -38,10 +38,18 @@ jobs:
         run: |
           BEFORE=$(git rev-parse HEAD)
 
-          if ! git describe --tags --abbrev=0 2>/dev/null; then
+          if ! LAST_TAG=$(git describe --tags --abbrev=0 2>/dev/null); then
             npx standard-version --first-release
           else
-            npx standard-version
+            # standard-version treats a breaking change before 1.0.0 as a MINOR bump (0.0.7 -> 0.1.0).
+            # A breaking commit (`feat!:`, `fix(scope)!:` or a `BREAKING CHANGE:` footer) must make the
+            # first stable release 1.0.0, so force a major bump while the line is still 0.x.
+            RELEASE_AS=""
+            if [[ "$LAST_TAG" =~ ^v0\. ]] && git log "$LAST_TAG"..HEAD --format='%s%n%b' \
+              | grep -qE '^[a-z]+(\([^)]*\))?!: |^BREAKING[ -]CHANGE:'; then
+              RELEASE_AS="--release-as major"
+            fi
+            npx standard-version $RELEASE_AS
           fi
 
           AFTER=$(git rev-parse HEAD)

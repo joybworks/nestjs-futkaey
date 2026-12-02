@@ -10,7 +10,6 @@ import {
   FindOneOptions,
   FindOptionsWhere,
   InsertResult,
-  ObjectId,
   QueryRunner,
   RemoveOptions,
   SaveOptions,
@@ -21,8 +20,9 @@ import { PickKeysByType } from 'typeorm/common/PickKeysByType';
 import { QueryDeepPartialEntity } from 'typeorm/query-builder/QueryPartialEntity';
 import { UpsertOptions } from 'typeorm/repository/UpsertOptions';
 import { IdEntity } from '../entity/id.entity';
+import type { ObjectIdLike } from './db.util';
 
-type PrimitiveCriteria = string | string[] | number | number[] | Date | Date[] | ObjectId | ObjectId[];
+type PrimitiveCriteria = string | string[] | number | number[] | Date | Date[] | ObjectIdLike | ObjectIdLike[];
 
 export abstract class AppRepository<AppEntity extends IdEntity, AppModel extends AggregateRoot> {
   readonly entityName?: string;
@@ -58,7 +58,6 @@ export abstract class AppRepository<AppEntity extends IdEntity, AppModel extends
   abstract delete(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>): Promise<DeleteResult>;
   abstract softDelete(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>, partialEntity: Partial<AppModel>): Promise<UpdateResult>;
   abstract restore(criteria: PrimitiveCriteria | FindOptionsWhere<AppEntity>, partialEntity: Partial<AppModel>): Promise<UpdateResult>;
-  abstract exist(options?: FindManyOptions<AppEntity>): Promise<boolean>;
   abstract exists(options?: FindManyOptions<AppEntity>): Promise<boolean>;
   abstract existsBy(where: FindOptionsWhere<AppEntity> | FindOptionsWhere<AppEntity>[]): Promise<boolean>;
   abstract count(options?: FindManyOptions<AppEntity>): Promise<number>;
@@ -74,7 +73,7 @@ export abstract class AppRepository<AppEntity extends IdEntity, AppModel extends
   abstract findByIds(ids: any[]): Promise<AppModel[]>;
   abstract findOne(options: FindOneOptions<AppEntity>): Promise<AppModel | null>;
   abstract findOneBy(where: FindOptionsWhere<AppEntity> | FindOptionsWhere<AppEntity>[]): Promise<AppModel | null>;
-  abstract findOneById(id: number | string | Date | ObjectId): Promise<AppModel | null>;
+  abstract findOneById(id: number | string | Date | ObjectIdLike): Promise<AppModel | null>;
   abstract findOneOrFail(options: FindOneOptions<AppEntity>): Promise<AppModel>;
   abstract findOneByOrFail(where: FindOptionsWhere<AppEntity> | FindOptionsWhere<AppEntity>[]): Promise<AppModel>;
   abstract query(query: string, parameters?: any[]): Promise<any>;

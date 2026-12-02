@@ -3,9 +3,27 @@ import { ClsContextProvider } from '../context/cls-context.provider';
 import { IContextProvider } from '../context/context.interface';
 import { ContextMiddleware } from '../context/context.middleware';
 import { NoopContextProvider } from '../context/noop-context.provider';
-import { isRegularMode, setModuleOptions } from './nestjs-futkaey.accessor';
+import { setModuleOptions } from './nestjs-futkaey.accessor';
 import { NESTJS_FUTkaey_CONTEXT_PROVIDER, NESTJS_FUTkaey_OPTIONS } from './nestjs-futkaey.constants';
 import { NestjsFutkaeyAsyncOptions, NestjsFutkaeyModuleOptions } from './nestjs-futkaey.interfaces';
+
+/** True when the optional nestjs-cls peer is installed. */
+function isClsInstalled(): boolean {
+  try {
+    require.resolve('nestjs-cls');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Regular mode never filters by tenant, but it still records the signed-in user (audit fields) when nestjs-cls is
+ * installed. Without nestjs-cls it falls back to the system user id.
+ */
+function usesCls(options: NestjsFutkaeyModuleOptions): boolean {
+  return options.tenancy.mode !== 'regular' || isClsInstalled();
+}
 
 @Global()
 @Module({})
@@ -13,12 +31,12 @@ export class NestjsFutkaeyModule implements NestModule {
   static forRoot(options: NestjsFutkaeyModuleOptions): DynamicModule {
     setModuleOptions(options);
 
-    const contextProvider: IContextProvider = options.tenancy.mode === 'regular'
-      ? new NoopContextProvider()
-      : new ClsContextProvider();
+    const contextProvider: IContextProvider = usesCls(options)
+      ? new ClsContextProvider()
+      : new NoopContextProvider();
 
     const imports: DynamicModule[] = [];
-    if (options.tenancy.mode !== 'regular') {
+    if (usesCls(options)) {
       try {
         const { ClsModule } = require('nestjs-cls');
         imports.push(
@@ -74,9 +92,7 @@ export class NestjsFutkaeyModule implements NestModule {
         {
           provide: NESTJS_FUTkaey_CONTEXT_PROVIDER,
           useFactory: (options: NestjsFutkaeyModuleOptions): IContextProvider => {
-            return options.tenancy.mode === 'regular'
-              ? new NoopContextProvider()
-              : new ClsContextProvider();
+            return usesCls(options) ? new ClsContextProvider() : new NoopContextProvider();
           },
           inject: [NESTJS_FUTkaey_OPTIONS],
         },
@@ -90,8 +106,6 @@ export class NestjsFutkaeyModule implements NestModule {
   }
 
   configure(consumer: MiddlewareConsumer): void {
-    if (!isRegularMode()) {
-      consumer.apply(ContextMiddleware).forRoutes('*');
-    }
+    consumer.apply(ContextMiddleware).forRoutes('*');
   }
 }

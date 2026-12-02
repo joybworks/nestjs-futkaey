@@ -1,19 +1,45 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { Injectable, mixin, Type } from '@nestjs/common';
+import { Injectable, Logger, mixin, Type } from '@nestjs/common';
 import { InjectDataSource } from '@nestjs/typeorm';
 import { DataSource } from 'typeorm';
 import { BasicAggregateRoot } from '../aggregate/aggregate-root';
+import { getModuleOptions } from '../config/nestjs-futkaey.accessor';
 import { IdEntity } from '../entity/id.entity';
 import { AppRepository } from '../repository/app.repository';
 import { RepositoryMixin } from '../repository/repository.mixin';
 import { DYNAMIC_ENTITY_METADATA, DynamicEntityMetadata } from './dynamic-entity.decorator';
+import type { DynamicSyncResult } from './dynamic.repository';
+import {
+  createDynamicTable, dropDynamicTable, listDynamicTables, namePattern, sqlFlavorOf,
+  syncDynamicTableColumns, tableExists, type SqlFlavor,
+} from './dynamic-sql.util';
+
+export interface DynamicRepositoryOptions {
+  /** Name of the TypeORM data source to use (the default one when omitted). Lets one app mix databases. */
+  dataSourceName?: string;
+}
+
+/** Result a read returns when its table/collection does not exist yet (`readMissing: 'empty'`). */
+const EMPTY_READ: Record<string, () => unknown> = {
+  find: () => [],
+  findBy: () => [],
+  findOne: () => null,
+  findOneBy: () => null,
+  findAndCount: () => ({ data: [], total: 0 }),
+  findAndCountBy: () => ({ data: [], total: 0 }),
+  count: () => 0,
+  countBy: () => 0,
+  exists: () => false,
+  existsBy: () => false,
+};
 
 export const DynamicRepositoryMixin = <
   AppEntity extends IdEntity,
   AppModel extends BasicAggregateRoot,
 >(
   entityClass: Type<AppEntity>,
-  modelClass: Type<AppModel>
+  modelClass: Type<AppModel>,
+  repositoryOptions: DynamicRepositoryOptions = {},
 ) => {
   const metadata = DYNAMIC_ENTITY_METADATA.get(entityClass);
   if (!metadata) {
@@ -26,11 +52,15 @@ export const DynamicRepositoryMixin = <
 
   @Injectable()
   class DynamicRepositoryImpl {
+    readonly #logger = new Logger(`DynamicRepository(${entityClass.name})`);
     readonly #repositoryCache = new Map<string, AppRepository<AppEntity, AppModel>>();
-    readonly #collectionReadyCache = new Map<string, Promise<void>>();
+    /** In-flight provisioning, so concurrent first writes share one DDL. Cleared on failure. */
+    readonly #provisioning = new Map<string, Promise<void>>();
+    /** Names known to exist. Positive-only: a miss is always re-checked. */
+    readonly #provisioned = new Set<string>();
     readonly #dataSource: DataSource;
 
-    constructor(@InjectDataSource() dataSource: DataSource) {
+    constructor(@InjectDataSource(repositoryOptions.dataSourceName) dataSource: DataSource) {
       this.#dataSource = dataSource;
       const readOnlyMethods = new Set([
         'find', 'findOne', 'findBy', 'findOneBy', 'findAndCount', 'findAndCountBy',
@@ -56,6 +86,12 @@ export const DynamicRepositoryMixin = <
             return typeof value === 'function' ? value.bind(target) : value;
           }
 
+          if (prop === 'isProvisioned') return (id: any) => target.#isProvisioned(target.#requireId(id));
+          if (prop === 'syncSchema') {
+            return (id?: any) => target.#syncSchema(id === undefined || id === null ? undefined : id);
+          }
+          if (prop === 'onApplicationBootstrap') return () => target.#syncOnBoot();
+
           if (typeof prop === 'string' && (prop === 'init' || prop === 'destroy')) {
             if (config.readOnly) {
               return async () => Promise.reject(new Error(
@@ -63,12 +99,17 @@ export const DynamicRepositoryMixin = <
                 `owned/populated by an external pipeline); '${prop}' is not supported.`
               ));
             }
+            if (config.provision === 'manual') {
+              return async () => Promise.reject(new Error(
+                `${config.entityClass.name} uses provision: 'manual' (you own its tables); '${prop}' is not supported.`
+              ));
+            }
             return async (id?: any) => {
               if (id === undefined || id === null) {
                 return Promise.reject(new Error('ID is required for init/destroy operations'));
               }
-              if (prop === 'init') return target.#initCollection(id);
-              else return target.#destroyCollection(id);
+              if (prop === 'init') return target.#provision(id);
+              else return target.#destroy(id);
             };
           }
 
@@ -83,7 +124,11 @@ export const DynamicRepositoryMixin = <
           if (typeof prop === 'string' && appRepoMethods.has(prop)) {
             return async (...args: any[]) => {
               const id = target.#extractId(args);
-              await target.#ensureCollectionReady(id);
+              if (writeOnlyMethods.has(prop)) {
+                if (config.provision === 'lazy') await target.#provision(id);
+              } else if (prop in EMPTY_READ && config.readMissing === 'empty' && !(await target.#isProvisioned(id))) {
+                return EMPTY_READ[prop]();
+              }
               const repo = target.#getRepositoryForId(id);
               return (repo as any)[prop](...args);
             };
@@ -92,6 +137,40 @@ export const DynamicRepositoryMixin = <
           return (target as any)[prop];
         }
       });
+    }
+
+    #requireId(id: any): any {
+      if (id === undefined || id === null || id === '') {
+        throw new Error(`${config.idField} is required.`);
+      }
+      return id;
+    }
+
+    #isMongo(): boolean {
+      return this.#dataSource.driver.options.type === 'mongodb';
+    }
+
+    #driverType(): string {
+      return String(this.#dataSource.driver.options.type);
+    }
+
+    #flavor(): SqlFlavor {
+      return sqlFlavorOf(this.#driverType());
+    }
+
+    #nameOf(id: any): string {
+      return config.collectionNameGenerator(id.toString());
+    }
+
+    #basePath(): string {
+      return this.#dataSource.getMetadata(entityClass).tablePath;
+    }
+
+    /** Path the cloned table lives at: same schema/database as the base table unless the name carries its own. */
+    #tablePathOf(name: string): string {
+      if (name.includes('.')) return name;
+      const meta = this.#dataSource.getMetadata(entityClass);
+      return this.#dataSource.driver.buildTableName(name, meta.schema, meta.database);
     }
 
     #extractId(args: any[]): any {
@@ -128,30 +207,141 @@ export const DynamicRepositoryMixin = <
       );
     }
 
-    async #ensureCollectionReady(id: any): Promise<void> {
-      const cacheKey = `${id.toString()}_${config.entityClass.name}`;
-      const cachedPromise = this.#collectionReadyCache.get(cacheKey);
-      if (cachedPromise) return cachedPromise;
+    // ---- existence -------------------------------------------------------------------------------------------
 
-      const collectionName = config.collectionNameGenerator(id.toString());
-      const readyPromise = (async () => {
-        if (this.#dataSource.driver.options.type === 'mongodb') {
-          try {
-            const db = this.#getMongoClient().db();
-            const collection = db.collection(collectionName);
-            await this.#ensureIndexes(collectionName);
-            const collections = await db.listCollections({ name: collectionName }).toArray();
-            if (collections.length === 0) {
-              await collection.insertOne({ _temp: true });
-              await collection.deleteOne({ _temp: true });
-            }
-            // eslint-disable-next-line @typescript-eslint/no-unused-vars
-          } catch (_e) { /* collection will be created on insert */ }
+    async #exists(id: any): Promise<boolean> {
+      const name = this.#nameOf(id);
+      if (this.#isMongo()) {
+        const db = this.#getMongoClient().db();
+        return (await db.listCollections({ name }, { nameOnly: true }).toArray()).length > 0;
+      }
+      return tableExists(this.#dataSource, this.#flavor(), this.#driverType(), this.#tablePathOf(name));
+    }
+
+    async #isProvisioned(id: any): Promise<boolean> {
+      const key = id.toString();
+      if (this.#provisioned.has(key)) return true;
+      const present = await this.#exists(id);
+      if (present) this.#provisioned.add(key);
+      return present;
+    }
+
+    // ---- provisioning ----------------------------------------------------------------------------------------
+
+    #provision(id: any): Promise<void> {
+      const key = id.toString();
+      if (this.#provisioned.has(key)) return Promise.resolve();
+      const inFlight = this.#provisioning.get(key);
+      if (inFlight) return inFlight;
+      const run = (async () => {
+        if (this.#isMongo()) await this.#createCollection(id);
+        else await this.#createTable(id);
+        this.#provisioned.add(key);
+      })().finally(() => this.#provisioning.delete(key));
+      this.#provisioning.set(key, run);
+      return run;
+    }
+
+    async #createTable(id: any): Promise<void> {
+      await createDynamicTable(
+        this.#dataSource, this.#flavor(), this.#driverType(), this.#tablePathOf(this.#nameOf(id)), this.#basePath(),
+      );
+    }
+
+    async #createCollection(id: any): Promise<void> {
+      const name = this.#nameOf(id);
+      const db = this.#getMongoClient().db();
+      if ((await db.listCollections({ name }, { nameOnly: true }).toArray()).length === 0) {
+        try {
+          await db.createCollection(name);
+        } catch (error: any) {
+          if (error?.code !== 48) throw error; // 48 = NamespaceExists (lost a race, harmless)
         }
-      })();
+      }
+      await this.#ensureIndexes(name);
+    }
 
-      this.#collectionReadyCache.set(cacheKey, readyPromise);
-      await readyPromise;
+    async #destroy(id: any): Promise<void> {
+      const key = id.toString();
+      const name = this.#nameOf(id);
+      this.#repositoryCache.delete(`${key}_${config.entityClass.name}`);
+      this.#provisioned.delete(key);
+      this.#provisioning.delete(key);
+      if (this.#isMongo()) {
+        try {
+          const db = this.#getMongoClient().db();
+          if ((await db.listCollections({ name }, { nameOnly: true }).toArray()).length > 0) {
+            await db.collection(name).drop();
+          }
+        } catch (error) {
+          throw new Error(
+            `Failed to drop collection ${name}: ${error instanceof Error ? error.message : String(error)}`,
+            { cause: error },
+          );
+        }
+        return;
+      }
+      await dropDynamicTable(this.#dataSource, this.#flavor(), this.#driverType(), this.#tablePathOf(name));
+    }
+
+    // ---- schema sync -----------------------------------------------------------------------------------------
+
+    async #syncSchema(id?: any): Promise<DynamicSyncResult[]> {
+      if (config.readOnly || config.provision === 'manual') {
+        throw new Error(
+          `${config.entityClass.name}: syncSchema is not available for readOnly/manual dynamic entities.`
+        );
+      }
+      if (this.#isMongo()) return this.#syncMongo(id);
+      const flavor = this.#flavor();
+      const driverType = this.#driverType();
+      const base = this.#basePath();
+      let targets: string[];
+      if (id !== undefined) {
+        const path = this.#tablePathOf(this.#nameOf(id));
+        if (!(await tableExists(this.#dataSource, flavor, driverType, path))) return [];
+        targets = [path];
+      } else {
+        const generator = (x: string) => this.#tablePathOf(config.collectionNameGenerator(x));
+        targets = await listDynamicTables(this.#dataSource, flavor, driverType, generator, base);
+      }
+      const results: DynamicSyncResult[] = [];
+      for (const path of targets) {
+        const added = await syncDynamicTableColumns(this.#dataSource, flavor, driverType, path, base);
+        results.push({ name: path, added });
+      }
+      return results;
+    }
+
+    async #syncMongo(id?: any): Promise<DynamicSyncResult[]> {
+      const db = this.#getMongoClient().db();
+      let names: string[];
+      if (id !== undefined) {
+        const name = this.#nameOf(id);
+        names = (await db.listCollections({ name }, { nameOnly: true }).toArray()).map((c: any) => c.name);
+      } else {
+        const pattern = namePattern(config.collectionNameGenerator);
+        const all: string[] = (await db.listCollections({}, { nameOnly: true }).toArray()).map((c: any) => c.name);
+        names = pattern
+          ? all.filter(n => n !== config.baseCollectionName
+            && n.startsWith(pattern.prefix) && n.endsWith(pattern.suffix))
+          : [];
+      }
+      for (const name of names) await this.#ensureIndexes(name);
+      return names.map(name => ({ name, added: [] }));
+    }
+
+    async #syncOnBoot(): Promise<void> {
+      const enabled = config.syncOnBoot ?? getModuleOptions().dynamic?.syncOnBoot ?? true;
+      if (!enabled || config.readOnly || config.provision === 'manual') return;
+      try {
+        const results = await this.#syncSchema();
+        for (const r of results.filter(x => x.added.length > 0)) {
+          this.#logger.log(`Added columns [${r.added.join(', ')}] to ${r.name}`);
+        }
+      } catch (error) {
+        this.#logger.warn(`Schema sync on boot skipped: ${error instanceof Error ? error.message : String(error)}`);
+      }
     }
 
     #getRepositoryForId(id: any): AppRepository<AppEntity, AppModel> {
@@ -168,28 +358,6 @@ export const DynamicRepositoryMixin = <
 
     #getMongoClient(): any {
       return (this.#dataSource.driver as any).queryRunner.databaseConnection;
-    }
-
-    async #initCollection(id: any): Promise<void> {
-      await this.#ensureCollectionReady(id);
-    }
-
-    async #destroyCollection(id: any): Promise<void> {
-      const cacheKey = `${id.toString()}_${config.entityClass.name}`;
-      const collectionName = config.collectionNameGenerator(id.toString());
-      this.#repositoryCache.delete(cacheKey);
-      this.#collectionReadyCache.delete(cacheKey);
-
-      if (this.#dataSource.driver.options.type === 'mongodb') {
-        try {
-          const db = this.#getMongoClient().db();
-          const collection = db.collection(collectionName);
-          const collections = await db.listCollections({ name: collectionName }).toArray();
-          if (collections.length > 0) await collection.drop();
-        } catch (error) {
-          throw new Error(`Failed to drop collection ${collectionName}: ${error instanceof Error ? error.message : String(error)}`);
-        }
-      }
     }
 
     async #ensureIndexes(collectionName: string): Promise<void> {
@@ -229,6 +397,7 @@ export const DynamicRepositoryMixin = <
     }
 
     #createDynamicRepository(collectionName: string): AppRepository<AppEntity, AppModel> {
+      const tablePath = this.#isMongo() ? collectionName : this.#tablePathOf(collectionName);
       const baseRepo = this.#dataSource.getRepository(entityClass);
       const originalMetadata = this.#dataSource.getMetadata(entityClass);
 
@@ -248,7 +417,7 @@ export const DynamicRepositoryMixin = <
           // collection name -- fine for the common case of same-schema sibling
           // tables.
           if (metaProp === 'tablePath') {
-            return collectionName;
+            return tablePath;
           }
           return Reflect.get(metaTarget, metaProp as string | symbol);
         }
@@ -270,10 +439,9 @@ export const DynamicRepositoryMixin = <
 
       const managerProxy = new Proxy(baseRepo.manager, {
         get: (managerTarget, managerProp) => {
-          // Modern TypeORM (0.3.x) reads `.dataSource` internally (e.g.
-          // `Repository.metadata` getter, `EntityManager.createQueryBuilder`);
-          // `.connection` is kept only as a deprecated alias. Both must be
-          // intercepted or the override silently never engages for SQL drivers.
+          // TypeORM reads `.dataSource` internally (e.g. `Repository.metadata` getter,
+          // `EntityManager.createQueryBuilder`); `.connection` survives only as a deprecated
+          // getter. Both are intercepted so the override cannot silently miss for SQL drivers.
           if (managerProp === 'connection' || managerProp === 'dataSource') return connectionProxy;
           return Reflect.get(managerTarget, managerProp as string | symbol);
         }

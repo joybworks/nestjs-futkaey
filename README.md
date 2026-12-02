@@ -51,7 +51,72 @@ npm install @nestjs/common @nestjs/core @nestjs/typeorm typeorm reflect-metadata
 npm install nestjs-cls
 # Optional, for CQRS:
 npm install @nestjs/cqrs
+# Only when you use a MongoDB (document) driver:
+npm install mongodb
 ```
+
+### Requirements
+
+| Package | Version |
+| --- | --- |
+| Node.js | `^20.19.0`, `^22.13.0` or `>=24.11.0` (developed on 26) |
+| NestJS (`@nestjs/common`, `@nestjs/core`, `@nestjs/cqrs`, `@nestjs/typeorm`) | `^12.0.0` |
+| TypeORM | `>=1.1.0 <3` |
+| nestjs-cls (multi-tenant modes) | `>=7.0.0 <9` |
+| mongodb (document drivers only) | `^7.0.0` |
+| TypeScript (building this package) | `~6.0` |
+| PostgreSQL (dynamic entities) | 12 or newer (column sync reads `pg_attribute.attgenerated`) |
+
+### Upgrading from 0.x to 1.0
+
+- **TypeORM 1.x and NestJS 12 are required.** The package is CommonJS and loads the ESM-only NestJS 12 packages through
+  `require(esm)`, which needs Node 20.19+ / 22.12+.
+- **`repository.exist()` was removed.** TypeORM 1.0 renamed it; use `exists()`.
+- **`ObjectId` is no longer re-exported by TypeORM**, so the repository API now accepts a structural `ObjectIdLike`
+  (anything with `toHexString()`, such as the `ObjectId` class of the `mongodb` package). Import `ObjectId` from `mongodb`.
+- **`mongodb` is an optional peer dependency.** Relational-only apps do not need it.
+- **`RepositoryMixin` now has an explicit return type** (`RepositoryInstance`), which keeps its private members out of
+  the published `.d.ts` files (TypeScript 6 rejects them).
+- **Writes by id are now tenant-scoped.** In multi-tenant / custom-hierarchy mode, `update`, `delete`, `softDelete` and
+  `restore` called with a primitive id (or id array) only touch rows of the current tenant; ids of other tenants are
+  ignored (`affected: 0`). Before, a tenant could change or delete another tenant's row if it knew the id.
+  A request with no tenant, or with the system id (a platform super admin), stays unscoped. An impersonating super admin
+  sends the target tenant, so it is scoped to that tenant like any member.
+- **Updates never move a row to another tenant.** Tenant fields are removed from update payloads.
+- **Not guarded:** `save()` of an entity that already has an id, `remove()`, `increment()` and `decrement()` do not
+  check the tenant. Load through the scoped repository first when the id comes from a client.
+- **Regular mode records the signed-in user.** If `nestjs-cls` is installed, regular mode fills `createdBy` /
+  `updatedBy` / `deletedBy` from the `x-user-id` header (configurable) instead of the system id. Tenant filtering stays
+  off. Without `nestjs-cls` it falls back to the system id. With `forRootAsync`, import `ClsModule` yourself.
+- **Behaviour changes inherited from TypeORM 1.x** that can affect repository calls:
+  - `null` / `undefined` inside a `where` object now throws instead of being ignored. Use `IsNull()` to match NULL.
+  - Non-nullable `ManyToOne` / owning `OneToOne` relations are joined with INNER JOIN.
+  - `findByIds` / `findOneById` on TypeORM's own `Repository` are gone; this package keeps its own
+    `findByIds()` / `findOneById()` on the repositories it builds.
+- **`newId()` / `isDatabaseId()` follow `databaseType`.** With `databaseType` set on the module, `newId()` returns a
+  native ObjectId only for `mongodb` and a UUID string for every other driver, even when the `mongodb` package is
+  installed. Without `databaseType` the previous behaviour applies (ObjectId whenever `mongodb` is installed).
+- **Request context no longer depends on middleware order.** `ContextMiddleware` opens a CLS context itself when
+  `nestjs-cls` has not opened one yet, so tenant and user headers are never lost or rejected.
+- **Dynamic entities changed** (see [Dynamic entities](#dynamic-entities)):
+  - Reads no longer create MongoDB collections; with the default `readMissing: 'empty'` a read on a missing
+    table/collection returns an empty result. Use `readMissing: 'throw'` for the old "fail on missing" behaviour on SQL.
+  - Writes create the table/collection (`provision: 'lazy'`), now on SQL too. `init(id)` / `destroy(id)` work on SQL.
+  - On boot, existing dynamic tables/collections are synced (`dynamic.syncOnBoot`, default `true`). Set it to
+    `false` to opt out.
+  - New: `isProvisioned(id)`, `syncSchema(id?)`, `SqlAuditableEntity`, `applyEntitySchemas()`, `ensureSchemas()`.
+- **Ids and the system user id follow each repository's database.** A Postgres and a MongoDB repository in the same
+  app now each get their own id format and system id. `getSystemUserId()` accepts an optional dialect, `isSystemId()`
+  recognises the system id of either database, and `systemUserId` may be `{ relational, document }`.
+- **New: `SnakeNamingStrategy`.** A drop-in replacement for the `typeorm-naming-strategies` package, which does not
+  declare TypeORM 1.x support. It follows the same rules as that package, so existing table and column names are
+  unchanged:
+
+  ```ts
+  import { SnakeNamingStrategy } from '@joyb-works/nestjs-futkaey';
+
+  TypeOrmModule.forRoot({ type: 'postgres', url, namingStrategy: new SnakeNamingStrategy() });
+  ```
 
 ---
 
@@ -259,7 +324,7 @@ Use `getContextValue` when you need tenant/user values outside of repository or 
 
 In a typical DDD layering:
 
-```
+```text
 ┌──────────────────────────────────────────────────────────────┐
 │  Presentation (Controllers, DTOs)                            │
 ├──────────────────────────────────────────────────────────────┤
@@ -318,6 +383,57 @@ export class TransactionEntity extends AuditableEntity {
 
 Use `DynamicRepository` with the entity class and aggregate ID (e.g. `creditcardId`) to read/write. The collection name is computed at runtime (e.g. `card_<id>_transactions`).
 
+### Provisioning (PostgreSQL, CockroachDB, MySQL/MariaDB and MongoDB)
+
+Each instance gets its own table (SQL) or collection (Mongo). SQL tables are **cloned from the base table** that
+TypeORM manages (`CREATE TABLE ... LIKE`), so the base table must exist (TypeORM `synchronize` or a migration).
+
+```typescript
+@DynamicEntity({
+  baseName: 'lookup',              // clones are named lookup_<id>
+  idField: 'orgKey',
+  schema: 'app',                   // optional, relational only
+  provision: 'lazy',               // 'lazy' (default) | 'eager' | 'manual'
+  readMissing: 'empty',            // 'empty' (default) | 'throw'
+  syncOnBoot: true,                // optional override of the module-wide setting
+})
+export class Lookup extends SqlAuditableEntity { /* ... */ }
+```
+
+| `provision` | Behaviour |
+| ----------- | --------- |
+| `lazy` | The table/collection is created right before the first **write**. Reads never create it. |
+| `eager` | Created only by an explicit `await repo.init(id)`. Writes never create it. |
+| `manual` | futkaey never creates, drops or alters it; `init`/`destroy`/`syncSchema` are rejected. |
+
+`readMissing: 'empty'` makes reads on a missing table return `[]` / `null` / `0` / `false` (`findAndCount` returns
+`{ data: [], total: 0 }`); `'throw'` lets the database raise its own error.
+
+Lifecycle helpers on every dynamic repository: `init(id)`, `destroy(id)` (drops the table/collection),
+`isProvisioned(id)` and `syncSchema(id?)`. Other SQL drivers (SQLite, ...) need `provision: 'manual'`.
+Create schemas before the DataSource starts with `ensureSchemas(client, applyEntitySchemas())`.
+Use `SqlAuditableEntity` instead of `AuditableEntity` on relational databases (explicit varchar audit columns).
+
+### Schema sync: on and off
+
+- **TypeORM `synchronize`** only manages the base tables. Dynamic clones are not in TypeORM's metadata, so it never
+  touches them.
+- **`dynamic: { syncOnBoot: true }` (default)**: on startup futkaey runs `syncSchema()`. On PostgreSQL it adds
+  columns the base table has and a clone lacks (additive only: name and type, no defaults/constraints, never drops).
+  On MongoDB it re-ensures the indexes of every existing collection. The result is logged.
+- **Off**: existing clones keep their old shape. Reads still work, but writes that include a new column fail on SQL
+  until you call `syncSchema()` or migrate. Newly created instances are always cloned from the current base table.
+  Mongo indexes are ensured again on the first write of each process, so they self-heal.
+- If the base table is missing when a clone is needed, `init`/the first write throws a clear error.
+
+### Several databases in one app
+
+`databaseType` is only the default. Ids follow the database each repository talks to: relational repositories use
+UUID strings, MongoDB ones use ObjectIds, and the system user id is `00000000-0000-0000-0000-000000000000` vs
+`000000000000000000000000` accordingly. Override with `systemUserId: '...'` or
+`systemUserId: { relational: '...', document: '...' }`. A dynamic repository can target a named data source:
+`DynamicRepositoryMixin(Entity, Model, { dataSourceName: 'analytics' })`.
+
 ---
 
 ## Samples
@@ -333,22 +449,22 @@ See the [`samples/`](./samples/) directory for full NestJS examples:
 
 ## API reference
 
-| Export                | Description                             |
-|-----------------------|-----------------------------------------|
-| `NestjsFutkaeyModule` | NestJS module                           |
-| `BasicAggregateRoot`  | Non-tenant aggregate root               |
-| `TenantAggregateRoot` | Tenant-scoped aggregate root            |
-| `AggregateProp`       | Marks domain properties for marshalling |
-| `RepositoryMixin`     | Repository with tenant + marshalling    |
-| `AppRepository`       | Repository interface type               |
-| `DynamicEntity`       | Per-aggregate collection decorator      |
-| `DynamicRepository`   | Repository for dynamic entities         |
-| `TenantAware`         | Marks entity as tenant-aware            |
-| `setModuleOptions`    | Set tenancy/audit config imperatively   |
-| `getContextValue`     | Read value from CLS (e.g. tenant, user) |
-| `DatabaseId`          | Type for entity primary key / `id` column values |
-| `newId`               | Create a value for the driver’s `id` column     |
-| `getDefaultSystemUserId` | Default system-user id for a `databaseType`  |
+| Export | Description |
+| ------ | ----------- |
+| `NestjsFutkaeyModule` | NestJS module |
+| `BasicAggregateRoot` | Non-tenant aggregate root |
+| `TenantAggregateRoot` | Tenant-scoped aggregate root |
+| `AggregateProp` | Marks domain properties for marshalling |
+| `RepositoryMixin` | Repository with tenant + marshalling |
+| `AppRepository` | Repository interface type |
+| `DynamicEntity` | Per-aggregate collection decorator |
+| `DynamicRepository` | Repository for dynamic entities |
+| `TenantAware` | Marks entity as tenant-aware |
+| `setModuleOptions` | Set tenancy/audit config imperatively |
+| `getContextValue` | Read value from CLS (e.g. tenant, user) |
+| `DatabaseId` | Type for entity primary key / `id` column values |
+| `newId` | Create a value for the driver’s `id` column |
+| `getDefaultSystemUserId` | Default system-user id for a `databaseType` |
 
 ---
 
@@ -360,7 +476,7 @@ Futkaey uses [standard-version](https://github.com/conventional-changelog/standa
 
 Follow [Conventional Commits](https://www.conventionalcommits.org/):
 
-```
+```text
 <type>(<scope>): <subject>
 ```
 
