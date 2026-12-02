@@ -1,6 +1,6 @@
 {
   "name": "@joyb-works/nestjs-futkaey",
-  "version": "0.0.7",
+  "version": "1.0.0",
   "description": "NestJS => TypeORM DDD patterns with configurable tenancy support",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",

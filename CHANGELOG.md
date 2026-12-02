@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file. See [standard-version](https://github.com/conventional-changelog/standard-version) for commit guidelines.
 
+## [1.0.0](https://github.com/joybworks/nestjs-futkaey/compare/v0.0.7...v1.0.0) (2026-12-02)
+
+
+### ⚠ BREAKING CHANGES
+
+* enhance dynamic repository with schema synchronization and object ID support
+
+### Features
+
+* enhance dynamic repository with schema synchronization and object ID support ([0c99d3a](https://github.com/joybworks/nestjs-futkaey/commit/0c99d3a3f6270ae26bd05748771cc9e31ba8790c))
+
 ### [0.0.7](https://github.com/joybworks/nestjs-futkaey/compare/v0.0.6...v0.0.7) (2026-11-11)
 
 
